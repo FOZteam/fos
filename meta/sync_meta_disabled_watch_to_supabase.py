@@ -18,7 +18,9 @@
 import os
 import sys
 import uuid
+import threading
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -38,6 +40,22 @@ from router_visibility import build_extra_visibility
 #   act_844950925329901）都只对 token2/3 可见。
 #   改法与 sync_meta_billing_activities v3 同款：UserTokenRouter 按户选 token，
 #   没有任何健康 token 可见的户直接跳过。单 token 时行为与 v1 一致。
+# ──────────────────────────────────────────────────────────────────────
+
+# ── v4（2026-11-01）逐户请求改为有界并发 ─────────────────────────────────
+#   现象：cron 是 30 */1（每小时），外层宝塔 flock -xn。单轮实测 43~59 分钟
+#   （11-01 有一轮 112 分钟），踩着 60 分钟边界 → 下一个 :30 常被 flock 跳过，
+#   实际每天只跑 12~15 轮（库内 ad_account_status_snapshot_hourly 实测）。
+#   根因：约 3,420 户 × (1 次节点 GET + 活户再加 activities/spend) ≈ 4,400 次
+#   请求全部串行，耗时 = 请求次数 × 单次网络延迟。
+#   改法：只把「逐户 process_account」放进线程池（WATCH_CONCURRENCY，默认 4）。
+#     · 每户发出的请求、参数、回看窗口完全不变 —— Meta 的账户级（BUC）限流按户计，
+#       单户每轮调用次数不变；变的只是同一时刻在飞的请求数。
+#     · token 路由 index_for() 仍在主线程按原顺序计算，不进线程。
+#     · 每个线程用自己的一组 Meta client（同一 token 清单、同一下标），不共享 Session。
+#     · job_run_id / snapshot_time / snapshot_hour 仍在开跑时一次定死；
+#       写库仍在全部抓完后统一去重 upsert —— 唯一键与去重口径不变。
+#   回退：.env 设 WATCH_CONCURRENCY=1 → 走原串行路径，行为与 v3 逐行一致。
 # ──────────────────────────────────────────────────────────────────────
 
 # ---- 复用现有脚本的逻辑（保证 billing/spend 去重键一致）----
@@ -127,6 +145,8 @@ CONFIG = {
     # 终局抢拉自愈窗口：封号(跳变)后 N 天内每小时持续重抓 activities/spend
     #   （upsert 幂等，重抓不重复；覆盖抢拉当次失败的情况）。0=只在跳变那一小时抢拉一次。
     "GRAB_RETRY_DAYS": int(os.getenv("WATCH_GRAB_RETRY_DAYS", "3")),
+    # [v4] 逐户并发数。1 = 原串行（回退开关）。
+    "CONCURRENCY": max(1, int(os.getenv("WATCH_CONCURRENCY", "4"))),
 }
 
 
@@ -588,22 +608,55 @@ def run() -> int:
                 watch = [a for a in universe
                          if status_map.get(a) in ALIVE_STATUSES or a not in status_map
                          or a in grab_retry_ids]
-            print(f"[watch] BM={bm} universe={len(universe)} watch={len(watch)}")
+            print(f"[watch] BM={bm} universe={len(universe)} watch={len(watch)} 并发={CONFIG['CONCURRENCY']}")
             total_watch += len(watch)
 
-            for aid in watch:
-                prev = status_map.get(aid)
-                _ti = token_router.index_for(aid) if token_router else 0
+            # [v4] 与上面 act_clients / ins_clients 下标一一对应的 token 清单
+            client_tokens = list(router_tokens) if token_router is not None else [wu["token"]]
+            _tls = threading.local()
+
+            def _clients_for(ti: int):
+                # 串行：沿用主线程那组 client（与 v3 完全一致）
+                if CONFIG["CONCURRENCY"] <= 1:
+                    return act_clients[ti], ins_clients[ti]
+                # 并发：每个线程懒建自己的一组 client，不共享 HTTP Session
+                if not hasattr(_tls, "act"):
+                    _tls.act = [MetaActivitiesClient(t, CONFIG["GRAPH_API_VERSION"], CONFIG["REQUEST_TIMEOUT"])
+                                for t in client_tokens]
+                    _tls.ins = [MetaInsightsClient(t, CONFIG["GRAPH_API_VERSION"], CONFIG["REQUEST_TIMEOUT"])
+                                for t in client_tokens]
+                return _tls.act[ti], _tls.ins[ti]
+
+            def _work(aid: str, prev: Optional[int], ti: int):
+                a_cli, i_cli = _clients_for(ti)
                 try:
-                    h, brs, srs, alert = process_account(
+                    res = process_account(
                         ad_account_id=aid, prev_status=prev,
-                        act_client=act_clients[_ti], ins_client=ins_clients[_ti], repo=repo,
+                        act_client=a_cli, ins_client=i_cli, repo=repo,
                         target_event_types=target_event_types, job_run_id=job_run_id,
                         now_utc=now_utc, snap_hour_iso=snap_hour_iso,
                         lookback_days=CONFIG["THIN_LOOKBACK_DAYS"],
                         page_limit=CONFIG["PAGE_LIMIT"], spend_page_limit=CONFIG["SPEND_PAGE_LIMIT"],
                         force_grab=(aid in grab_retry_ids),
                     )
+                    return aid, prev, res, None
+                except Exception as exc:
+                    return aid, prev, None, exc
+
+            # token 下标仍在主线程、按 watch 原顺序计算（index_for 不进线程）。
+            # 串行路径用生成器逐户惰性计算，与 v3 的调用时序一致；
+            # 并发路径由 Executor.map 在主线程一次性取完。
+            def _tasks():
+                for aid in watch:
+                    yield aid, status_map.get(aid), (token_router.index_for(aid) if token_router else 0)
+
+            def _consume(results) -> None:
+                nonlocal total_ok_accounts, total_transitions
+                for aid, prev, res, err in results:
+                    if err is not None:
+                        print(f"[账户处理失败] {aid}: {err}")
+                        continue
+                    h, brs, srs, alert = res
                     all_hourly.append(h)
                     all_billing.extend(brs)
                     all_spend.extend(srs)
@@ -612,9 +665,14 @@ def run() -> int:
                         alerts.append(alert)
                         total_transitions += 1
                         print(f"[跳变] {aid} {prev}->2  gap≈{alert['estimated_gap']} {alert['currency'] or ''}")
-                except Exception as exc:
-                    print(f"[账户处理失败] {aid}: {exc}")
-                    continue
+
+            if CONFIG["CONCURRENCY"] <= 1:
+                _consume(_work(*t) for t in _tasks())
+            else:
+                # raw 专用 client 在 _t() 里是懒建的；先在主线程建好，避免线程里并发初始化
+                _t(repo.c, "raw_meta_billing_events")
+                with ThreadPoolExecutor(max_workers=CONFIG["CONCURRENCY"]) as pool:
+                    _consume(pool.map(lambda t: _work(*t), _tasks()))
         except Exception as exc:
             print(f"[BM失败] {bm}: {exc}")
             continue
