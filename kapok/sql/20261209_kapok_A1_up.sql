@@ -398,10 +398,11 @@ begin
 end;
 $$;
 
+-- public 模式的默认权限会自动给 fm_rps_app 执行权，这里一并收回
 revoke all on function public.upsert_kapok_card_note_history(text, text, text, text, text, timestamptz, text, timestamptz, text)
-  from public, anon, authenticated;
-revoke all on function public.upsert_kapok_card_txn(jsonb, text)    from public, anon, authenticated;
-revoke all on function public.upsert_kapok_account_txn(jsonb, text) from public, anon, authenticated;
+  from public, anon, authenticated, fm_rps_app;
+revoke all on function public.upsert_kapok_card_txn(jsonb, text)    from public, anon, authenticated, fm_rps_app;
+revoke all on function public.upsert_kapok_account_txn(jsonb, text) from public, anon, authenticated, fm_rps_app;
 grant execute on function public.upsert_kapok_card_note_history(text, text, text, text, text, timestamptz, text, timestamptz, text)
   to service_role;
 grant execute on function public.upsert_kapok_card_txn(jsonb, text)    to service_role;
