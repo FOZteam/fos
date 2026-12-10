@@ -11,6 +11,8 @@
 --       且没有被冲正，并且（金额 > $1，或 ≤ $1 但 ±2 小时内该卡绑定账户有同额 Meta 扣款；一笔扣款只确认最近的一笔授权）
 --                                                → 再加 CLEARING(SUCCESS) txn_no = KAPOK:C:<transaction_id>
 --       ≤ $1 且找不到同额 Meta 扣款（绑卡验证）     → 只有 AUTH，不产生 CLEARING（不进 card_payment_net）
+--       【2026-12-10 D3 修复】CLEARING 只投 UTC 日期已过去的交易：当天只有 AUTH，UTC 00:23 那轮补上前一天的清算
+--       （否则重算过去日期时，对账的「就近让位」看不到今天的账单，会把今天的 KAPOK 清算抢走）
 --   AUTHORIZATION / DECLINED，金额 > 0            → AUTH(FAILED)
 --   REVERSAL / APPROVED，金额 > 0                 → AUTH_CANCEL(SUCCESS) txn_no = KAPOK:R:<transaction_id>
 --       配对：同卡、同金额、同商户、24 小时内最近一笔 APPROVED 授权 → 那笔授权不产生 CLEARING
@@ -168,7 +170,7 @@ begin
     union all
     select b.*, 'C', 'CLEARING', 'SUCCESS'
     from base b where b.projectable and b.transaction_type = 'AUTHORIZATION' and b.status = 'APPROVED'
-                  and not b.reversed and (b.billing_amount_cents > 100 or b.small_meta_match)
+                  and not b.reversed and (b.billing_amount_cents > 100 or b.small_meta_match) and (b.transaction_time at time zone 'UTC')::date < (pg_catalog.now() at time zone 'UTC')::date
     union all
     select b.*, 'R', 'AUTH_CANCEL', 'SUCCESS'
     from base b where b.projectable and b.transaction_type = 'REVERSAL'
