@@ -23,6 +23,11 @@ KAPOK → RPS（Supabase）采集器（宝塔 /www/fm_recon/kapok/）
   KAPOK_CLIENT_ID
   KAPOK_CLIENT_SECRET
   KAPOK_BASE                   可不写；写了必须等于 https://api.kapokmumian.com
+  KAPOK_PIPELINE_NAME          可不写；心跳用的流水线名。不写时：回看 >48 小时记 kapok_sync_wide，否则 kapok_sync
+
+心跳：--job all 且非 --dry-run 时，跑完写一条 ops.pipeline_heartbeat
+  （PostgREST RPC public.record_pipeline_heartbeat，与 onecard 的 pipeline_heartbeat.py 同一入口）。
+  SUCCESS / FAILED + 失败任务名与错误码；心跳写失败只记日志，不改变退出码。
 
 用法（宝塔终端）：
   python3 sync_kapok_to_supabase.py --job all --dry-run          只拉不写，打印计数
@@ -37,6 +42,7 @@ import datetime as dt
 import fcntl
 import json
 import os
+import socket
 import sys
 import time
 import urllib.error
@@ -233,6 +239,25 @@ def rpc(sb, name, params):
     raise RuntimeError("RPC %s 失败：%s" % (name, type(last).__name__))
 
 
+def send_heartbeat(sb, pipeline, status, failed_jobs, jobs, duration, note):
+    """写 ops.pipeline_heartbeat；失败只记日志，不抛出（不影响退出码）。"""
+    payload = {
+        "p_pipeline_name": pipeline,
+        "p_status": status,
+        "p_failed_job_count": len(failed_jobs),
+        "p_failed_jobs": failed_jobs or None,
+        "p_duration_seconds": int(round(duration)),
+        "p_host": socket.gethostname(),
+        "p_note": note,
+        "p_jobs": jobs,
+    }
+    try:
+        hid = rpc(sb, "record_pipeline_heartbeat", payload)
+        log("心跳已写 pipeline=%s status=%s id=%s" % (pipeline, status, hid))
+    except Exception as ex:
+        log("心跳写入失败 pipeline=%s: %s" % (pipeline, type(ex).__name__))
+
+
 # ───────────────────────── 字段挑选（不碰 verificationCode） ─────────────────────────
 
 def pick_card(r):
@@ -336,6 +361,7 @@ def main():
         log("上一轮还没跑完，本轮跳过")
         return 0
 
+    run_t0 = time.time()
     now = dt.datetime.now(dt.timezone.utc)
     start = now - dt.timedelta(hours=args.lookback_hours)
     kp = KapokReader(base, cid, secret)
@@ -343,6 +369,8 @@ def main():
 
     jobs = ["cards", "card-txn", "account-txn"] if args.job == "all" else [args.job]
     failed = []
+    job_rows = []
+    failed_rows = []
     log("开始 job=%s dry_run=%s lookback_hours=%d" % (args.job, args.dry_run, args.lookback_hours))
     for j in jobs:
         t0 = time.time()
@@ -354,12 +382,27 @@ def main():
             else:
                 c = job_txn(kp, sb, ACCOUNT_TXN_PATH, "upsert_kapok_account_txn", start, now, args.dry_run)
             log("%s 完成 %s 用时%.1fs" % (j, json.dumps(c, ensure_ascii=False, sort_keys=True), time.time() - t0))
+            job_rows.append({"name": j, "status": "SUCCESS", "attempts": 1,
+                             "duration_seconds": int(round(time.time() - t0))})
         except (KapokError, RuntimeError) as ex:
             failed.append(j)
             log("%s 失败 %s: %s" % (j, type(ex).__name__, ex))
+            job_rows.append({"name": j, "status": "FAILED", "attempts": 1,
+                             "duration_seconds": int(round(time.time() - t0))})
+            failed_rows.append({"job_name": j, "error": ("%s: %s" % (type(ex).__name__, ex))[:200]})
         except Exception as ex:
             failed.append(j)
             log("%s 失败 %s" % (j, type(ex).__name__))
+            job_rows.append({"name": j, "status": "FAILED", "attempts": 1,
+                             "duration_seconds": int(round(time.time() - t0))})
+            failed_rows.append({"job_name": j, "error": type(ex).__name__})
+
+    if not args.dry_run and args.job == "all":
+        pipeline = (os.getenv("KAPOK_PIPELINE_NAME") or "").strip() or \
+            ("kapok_sync_wide" if args.lookback_hours > 48 else "kapok_sync")
+        send_heartbeat(sb, pipeline, "FAILED" if failed else "SUCCESS", failed_rows, job_rows,
+                       time.time() - run_t0, "lookback_hours=%d" % args.lookback_hours)
+
     if failed:
         log("结束：失败 %s" % ",".join(failed))
         return 2
