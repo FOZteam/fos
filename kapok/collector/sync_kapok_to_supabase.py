@@ -8,6 +8,10 @@ KAPOK → RPS（Supabase）采集器（宝塔 /www/fm_recon/kapok/）
   card-txn     GET /issuing/v1/card/transaction/list   → RPC public.upsert_kapok_card_txn（分批）
   account-txn  GET /issuing/v1/account/transaction/list→ RPC public.upsert_kapok_account_txn（分批）
   all          依次跑上面三个（任何一个失败，其余照跑，最后退出码非 0）
+  balances     GET /issuing/v1/card/list（只取 balance.available / balance.currency）
+               + GET /issuing/v1/account/list?accountCategory=PREPAID
+                                                        → RPC public.upsert_kapok_balance_snapshot（分批）
+               不属于 all；单独由宝塔 rps_kapok_balance 每 5 分钟跑（批次 E1/E2）
 
 只读 KAPOK（只有 GET，外加取 token 的 POST），不调任何花钱接口；不需要 KAPOK 私钥。
 
@@ -25,14 +29,16 @@ KAPOK → RPS（Supabase）采集器（宝塔 /www/fm_recon/kapok/）
   KAPOK_BASE                   可不写；写了必须等于 https://api.kapokmumian.com
   KAPOK_PIPELINE_NAME          可不写；心跳用的流水线名。不写时：回看 >48 小时记 kapok_sync_wide，否则 kapok_sync
 
-心跳：--job all 且非 --dry-run 时，跑完写一条 ops.pipeline_heartbeat
+心跳：--job all 或 --job balances 且非 --dry-run 时，跑完写一条 ops.pipeline_heartbeat
   （PostgREST RPC public.record_pipeline_heartbeat，与 onecard 的 pipeline_heartbeat.py 同一入口）。
   SUCCESS / FAILED + 失败任务名与错误码；心跳写失败只记日志，不改变退出码。
+  balances 的流水线名：KAPOK_BALANCE_PIPELINE_NAME，不写时 kapok_balance。
 
 用法（宝塔终端）：
   python3 sync_kapok_to_supabase.py --job all --dry-run          只拉不写，打印计数
   python3 sync_kapok_to_supabase.py --job all                    常规（交易回看 48 小时）
   python3 sync_kapok_to_supabase.py --job all --lookback-hours 720   宽窗口补数（30 天）
+  python3 sync_kapok_to_supabase.py --job balances --dry-run     只拉余额不写，打印计数
   不带参数时：--job 取 KAPOK_JOB（默认 all），--lookback-hours 取 KAPOK_LOOKBACK_HOURS（默认 48）
   —— 供宝塔 run_job.sh（只传脚本路径）调用。
 """
@@ -55,6 +61,7 @@ PROD_HOST = "api.kapokmumian.com"
 CARD_LIST_PATH = "/issuing/v1/card/list"
 CARD_TXN_PATH = "/issuing/v1/card/transaction/list"      # KAPOK 2026-12-07 答复：以 /issuing 前缀为准
 ACCOUNT_TXN_PATH = "/issuing/v1/account/transaction/list"
+ACCOUNT_LIST_PATH = "/issuing/v1/account/list"
 TOKEN_PATH = "/issuing/v1/oauth/token"
 
 PAGE_LIMIT = 100
@@ -274,6 +281,39 @@ def pick_card(r):
     }
 
 
+def _cents(v):
+    """KAPOK 金额（分）必须是整数；bool / 小数 / 字符串一律不认（返回 None）。"""
+    if isinstance(v, bool) or not isinstance(v, int):
+        return None
+    return v
+
+
+def pick_card_balance(r):
+    """card/list 一行 → 只挑 cardId / available / currency。⛔ balance.verificationCode 不取。"""
+    bal = r.get("balance") if isinstance(r.get("balance"), dict) else {}
+    cur = bal.get("currency") if isinstance(bal.get("currency"), str) else r.get("currency")
+    return {
+        "cardId": str(r.get("cardId") or "").strip(),
+        "available": _cents(bal.get("available")),
+        "currency": (cur.strip().upper() if isinstance(cur, str) and cur.strip() else "USD"),
+    }
+
+
+def pick_wallet(r):
+    """account/list 一行 → 只挑账户号 / 类别 / 币种 / 可用余额 / 状态码。"""
+    bal = r.get("balance") if isinstance(r.get("balance"), dict) else {}
+    st = r.get("accountStatus")
+    code = st.get("code") if isinstance(st, dict) else st
+    cur = r.get("currency")
+    return {
+        "accountId": str(r.get("accountId") or "").strip(),
+        "accountCategory": str(r.get("accountCategory") or "").strip().upper(),
+        "currency": (cur.strip().upper() if isinstance(cur, str) and cur.strip() else "USD"),
+        "available": _cents(bal.get("available")),
+        "accountStatus": (str(code).strip().upper() or None) if code is not None else None,
+    }
+
+
 def strip_secrets(obj):
     """交易行理论上没有敏感字段；保险起见递归去掉任何 verificationCode 键（库里也有 CHECK 兜底）。"""
     if isinstance(obj, dict):
@@ -326,20 +366,65 @@ def job_txn(kp, sb, path, rpc_name, start, end, dry_run):
     return counts
 
 
+def job_balances(kp, sb, observed_at, dry_run):
+    """卡余额 + 钱包余额。没有可用的 PREPAID 钱包 → 卡余额照写，最后抛 WALLET_NONE（心跳记 FAILED）。"""
+    counts = {"cards_fetched": 0, "cards_no_balance": 0, "wallets": 0,
+              "NEW": 0, "CHANGED": 0, "UNCHANGED": 0, "STALE": 0, "SKIPPED": 0,
+              "W_NEW": 0, "W_CHANGED": 0, "W_UNCHANGED": 0, "W_STALE": 0, "W_SKIPPED": 0}
+    cards = []
+    for r in kp.iter_all(CARD_LIST_PATH, []):
+        counts["cards_fetched"] += 1
+        c = pick_card_balance(r)
+        if not c["cardId"] or c["available"] is None:
+            counts["cards_no_balance"] += 1
+            continue
+        cards.append(c)
+
+    wallets = []
+    for r in kp.iter_all(ACCOUNT_LIST_PATH, [("accountCategory", "PREPAID")]):
+        w = pick_wallet(r)
+        if w["accountCategory"] != "PREPAID" or not w["accountId"] or w["available"] is None:
+            continue
+        wallets.append(w)
+    counts["wallets"] = len(wallets)
+
+    if not dry_run:
+        obs = rfc3339(observed_at)
+        chunks = [cards[i:i + RPC_CHUNK] for i in range(0, len(cards), RPC_CHUNK)] or [[]]
+        for i, chunk in enumerate(chunks):
+            out = rpc(sb, "upsert_kapok_balance_snapshot", {
+                "p_cards": chunk,
+                "p_wallets": wallets if i == 0 else [],
+                "p_observed_at": obs,
+                "p_source_host": PROD_HOST,
+            })
+            if isinstance(out, dict):
+                for k, v in (out.get("cards") or {}).items():
+                    if k in counts:
+                        counts[k] += int(v or 0)
+                for k, v in (out.get("wallets") or {}).items():
+                    if "W_" + k in counts:
+                        counts["W_" + k] += int(v or 0)
+
+    if not wallets:
+        raise KapokError("WALLET_NONE")
+    return counts
+
+
 # ───────────────────────── main ─────────────────────────
 
 def main():
     ap = argparse.ArgumentParser()
     # 宝塔 run_job.sh 只传脚本路径、不传参数 → 默认值可由环境变量给（KAPOK_JOB / KAPOK_LOOKBACK_HOURS）
-    ap.add_argument("--job", choices=["cards", "card-txn", "account-txn", "all"],
+    ap.add_argument("--job", choices=["cards", "card-txn", "account-txn", "all", "balances"],
                     default=(os.getenv("KAPOK_JOB") or "all").strip())
     ap.add_argument("--lookback-hours", type=int,
                     default=int((os.getenv("KAPOK_LOOKBACK_HOURS") or "48").strip()))
     ap.add_argument("--dry-run", action="store_true", help="只拉 KAPOK、不写库，打印计数")
     args = ap.parse_args()
 
-    if args.job not in ("cards", "card-txn", "account-txn", "all"):
-        raise SystemExit("KAPOK_JOB 只收 cards / card-txn / account-txn / all")
+    if args.job not in ("cards", "card-txn", "account-txn", "all", "balances"):
+        raise SystemExit("KAPOK_JOB 只收 cards / card-txn / account-txn / all / balances")
     if not (1 <= args.lookback_hours <= 24 * 90):
         raise SystemExit("--lookback-hours 只收 1~2160")
 
@@ -377,6 +462,8 @@ def main():
         try:
             if j == "cards":
                 c = job_cards(kp, sb, now, args.dry_run)
+            elif j == "balances":
+                c = job_balances(kp, sb, now, args.dry_run)
             elif j == "card-txn":
                 c = job_txn(kp, sb, CARD_TXN_PATH, "upsert_kapok_card_txn", start, now, args.dry_run)
             else:
@@ -402,6 +489,10 @@ def main():
             ("kapok_sync_wide" if args.lookback_hours > 48 else "kapok_sync")
         send_heartbeat(sb, pipeline, "FAILED" if failed else "SUCCESS", failed_rows, job_rows,
                        time.time() - run_t0, "lookback_hours=%d" % args.lookback_hours)
+    elif not args.dry_run and args.job == "balances":
+        pipeline = (os.getenv("KAPOK_BALANCE_PIPELINE_NAME") or "").strip() or "kapok_balance"
+        send_heartbeat(sb, pipeline, "FAILED" if failed else "SUCCESS", failed_rows, job_rows,
+                       time.time() - run_t0, "job=balances")
 
     if failed:
         log("结束：失败 %s" % ",".join(failed))
