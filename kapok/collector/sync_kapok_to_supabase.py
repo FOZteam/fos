@@ -29,6 +29,11 @@ KAPOK → RPS（Supabase）采集器（宝塔 /www/fm_recon/kapok/）
   KAPOK_BASE                   可不写；写了必须等于 https://api.kapokmumian.com
   KAPOK_PIPELINE_NAME          可不写；心跳用的流水线名。不写时：回看 >48 小时记 kapok_sync_wide，否则 kapok_sync
 
+共享 token（kapok-loader 迁移 0004，ADD O-4）：KAPOK 同一 client_id 谁取新 token 旧的就失效。
+  非 --dry-run 且 KAPOK_TOKEN_SHARED 不是 0（默认 1）时，先用 RPS 里共享的 token（public.kapok_token_get），
+  被 401 / 没有时按租约（public.kapok_token_lease / put）同一时刻只让一个系统去取；库出错或等不到 10 秒
+  就退回自己取（= 老做法）。⛔ token 不进日志、不进心跳。心跳备注追加 tok= tok401= tokdb= toklocal= 计数。
+
 心跳：--job all 或 --job balances 且非 --dry-run 时，跑完写一条 ops.pipeline_heartbeat
   （PostgREST RPC public.record_pipeline_heartbeat，与 onecard 的 pipeline_heartbeat.py 同一入口）。
   SUCCESS / FAILED + 失败任务名与错误码；心跳写失败只记日志，不改变退出码。
@@ -48,6 +53,7 @@ import datetime as dt
 import fcntl
 import json
 import os
+import re
 import socket
 import sys
 import time
@@ -125,13 +131,73 @@ def error_code(status, body):
 
 # ───────────────────────── KAPOK 只读客户端 ─────────────────────────
 
+TOKEN_WHO = "collector"
+TOKEN_WAIT_S = 10.0
+TOKEN_POLL_S = 1.0
+_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?$")
+
+
+def _seconds_left(expires_at):
+    """PostgREST 回的 timestamptz 字符串 → 距现在还有几秒（解析不了 ⇒ 0，当作不能用）。"""
+    m = _TS_RE.match(str(expires_at or "").strip())
+    if not m:
+        return 0
+    tz = m.group(3) or "+00:00"
+    if tz == "Z":
+        tz = "+00:00"
+    if len(tz) == 5:
+        tz = tz[:3] + ":" + tz[3:]
+    sign = 1 if tz[0] == "+" else -1
+    off = dt.timedelta(hours=int(tz[1:3]), minutes=int(tz[4:6])) * sign
+    t = dt.datetime.strptime(m.group(1) + " " + m.group(2), "%Y-%m-%d %H:%M:%S") - off
+    return int((t.replace(tzinfo=dt.timezone.utc) - dt.datetime.now(dt.timezone.utc)).total_seconds())
+
+
+class SupaTokenStore(object):
+    """共享 token 的库端（service_role 经 Supabase REST 调 public.kapok_token_*）。每次只调一次、不重试：出错就退回自取。"""
+
+    def __init__(self, sb):
+        self.sb = sb
+
+    def _rows(self, name, params):
+        data = self.sb.rpc(name, params).execute().data
+        if isinstance(data, dict):
+            data = [data]
+        return data if isinstance(data, list) else []
+
+    def get(self):
+        rows = self._rows("kapok_token_get", {"p_who": TOKEN_WHO})
+        if not rows:
+            return None
+        r = rows[0]
+        return ("USE", int(r["generation"]), r.get("access_token"), _seconds_left(r.get("expires_at")))
+
+    def lease(self, bad_generation):
+        r = self._rows("kapok_token_lease", {"p_who": TOKEN_WHO, "p_bad_generation": int(bad_generation)})[0]
+        return (str(r["action"]), int(r["generation"]), r.get("access_token"),
+                _seconds_left(r.get("expires_at")) if r.get("expires_at") else None)
+
+    def put(self, token, ttl):
+        data = self.sb.rpc("kapok_token_put", {"p_who": TOKEN_WHO, "p_token": token,
+                                               "p_ttl_seconds": int(ttl)}).execute().data
+        if isinstance(data, list):
+            data = data[0] if data else None
+        if isinstance(data, dict):
+            data = list(data.values())[0]
+        return int(data)
+
+
 class KapokReader(object):
-    def __init__(self, base, client_id, client_secret):
+    def __init__(self, base, client_id, client_secret, store=None):
         self.base = base.rstrip("/")
         self.cid = client_id
         self.secret = client_secret
         self.tok = None
         self.tok_exp = 0.0
+        self.store = store              # SupaTokenStore 或 None（--dry-run / KAPOK_TOKEN_SHARED=0）
+        self.gen = 0                    # 手上 token 的代次；自取的记「见过的库里最新代次」
+        self.local = False
+        self.n_tok = self.n_401 = self.n_db = self.n_local = 0
         # 直连，不走环境里的代理（宝塔固定出口 IP 在 KAPOK 白名单里）
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -156,9 +222,8 @@ class KapokReader(object):
                 raise KapokError("BODY_NOT_JSON")
         return status, body
 
-    def _token(self):
-        if self.tok and self.tok_exp > time.monotonic():
-            return self.tok
+    def _fetch_kapok(self):
+        """去 KAPOK oauth/token 取新的 → (token, ttl 秒)。"""
         basic = base64.b64encode(("%s:%s" % (self.cid, self.secret)).encode("utf-8")).decode("ascii")
         st, body = self._read("POST", self.base + TOKEN_PATH, {
             "Authorization": "Basic " + basic,
@@ -172,8 +237,77 @@ class KapokReader(object):
             raise KapokError("NO_ACCESS_TOKEN(%s)" % error_code(st, body))
         ttl = data.get("expiresIn")
         ttl = ttl if isinstance(ttl, int) and not isinstance(ttl, bool) and ttl > 0 else 300
-        self.tok, self.tok_exp = tok, time.monotonic() + max(30, ttl - 60)
+        self.n_tok += 1
+        return tok, ttl
+
+    def _hold(self, tok, ttl, gen, local=False):
+        self.tok, self.tok_exp, self.gen, self.local = tok, time.monotonic() + max(30, ttl - 60), gen, local
         return tok
+
+    def _local(self):
+        tok, ttl = self._fetch_kapok()
+        if self.store is not None:
+            self.n_local += 1
+        return self._hold(tok, ttl, self.gen, local=True)
+
+    def _use(self, row):
+        self.n_db += 1
+        return self._hold(row[2], int(row[3] or 0), int(row[1]))
+
+    def _renew(self, bad):
+        if self.store is None:
+            return self._local()
+        try:
+            row = self.store.lease(bad)
+        except Exception:
+            return self._local()
+        if row[0] == "USE" and row[2]:
+            return self._use(row)
+        if row[0] == "FETCH":
+            tok, ttl = self._fetch_kapok()
+            try:
+                gen = self.store.put(tok, ttl)
+            except Exception:
+                self.n_local += 1
+                self.gen = max(self.gen, int(row[1]))
+                return self._hold(tok, ttl, self.gen, local=True)
+            return self._hold(tok, ttl, gen)
+        deadline = time.monotonic() + TOKEN_WAIT_S          # WAIT：别人正在取
+        while time.monotonic() < deadline:
+            time.sleep(TOKEN_POLL_S)
+            try:
+                got = self.store.get()
+            except Exception:
+                return self._local()
+            if got is not None and got[2] and int(got[1]) > int(bad):
+                return self._use(got)
+        self.gen = max(self.gen, int(row[1]))
+        return self._local()
+
+    def _token(self):
+        if self.tok and self.tok_exp > time.monotonic():
+            return self.tok
+        if self.store is None:
+            return self._local()
+        try:
+            got = self.store.get()
+        except Exception:
+            return self._local()
+        stale = self.local and got is not None and int(got[1]) <= self.gen
+        if got is not None and got[2] and int(got[1]) > 0 and not stale:
+            return self._use(got)
+        return self._renew(self.gen)
+
+    def _on_401(self):
+        self.n_401 += 1
+        bad = self.gen
+        self.tok, self.tok_exp = None, 0.0
+        self._renew(bad)
+
+    def token_note(self):
+        if not (self.n_tok or self.n_401 or self.n_db or self.n_local):
+            return ""
+        return " tok=%d tok401=%d tokdb=%d toklocal=%d" % (self.n_tok, self.n_401, self.n_db, self.n_local)
 
     def get_page(self, path, params):
         """一页 GET → (data_list, next_cursor_or_None)。401 换 token 重试一次；429 退避重试。"""
@@ -188,7 +322,7 @@ class KapokReader(object):
             })
             if st == 401 and auth_retry:
                 auth_retry = False
-                self.tok, self.tok_exp = None, 0.0
+                self._on_401()
                 continue
             if st == 429:
                 rl += 1
@@ -449,14 +583,16 @@ def main():
     run_t0 = time.time()
     now = dt.datetime.now(dt.timezone.utc)
     start = now - dt.timedelta(hours=args.lookback_hours)
-    kp = KapokReader(base, cid, secret)
     sb = None if args.dry_run else make_supabase()
+    shared = sb is not None and (os.getenv("KAPOK_TOKEN_SHARED") or "1").strip().lower() not in ("0", "false", "off")
+    kp = KapokReader(base, cid, secret, SupaTokenStore(sb) if shared else None)
 
     jobs = ["cards", "card-txn", "account-txn"] if args.job == "all" else [args.job]
     failed = []
     job_rows = []
     failed_rows = []
-    log("开始 job=%s dry_run=%s lookback_hours=%d" % (args.job, args.dry_run, args.lookback_hours))
+    log("开始 job=%s dry_run=%s lookback_hours=%d token共享=%s" % (args.job, args.dry_run, args.lookback_hours,
+                                                                 "开" if shared else "关"))
     for j in jobs:
         t0 = time.time()
         try:
@@ -488,11 +624,11 @@ def main():
         pipeline = (os.getenv("KAPOK_PIPELINE_NAME") or "").strip() or \
             ("kapok_sync_wide" if args.lookback_hours > 48 else "kapok_sync")
         send_heartbeat(sb, pipeline, "FAILED" if failed else "SUCCESS", failed_rows, job_rows,
-                       time.time() - run_t0, "lookback_hours=%d" % args.lookback_hours)
+                       time.time() - run_t0, "lookback_hours=%d%s" % (args.lookback_hours, kp.token_note()))
     elif not args.dry_run and args.job == "balances":
         pipeline = (os.getenv("KAPOK_BALANCE_PIPELINE_NAME") or "").strip() or "kapok_balance"
         send_heartbeat(sb, pipeline, "FAILED" if failed else "SUCCESS", failed_rows, job_rows,
-                       time.time() - run_t0, "job=balances")
+                       time.time() - run_t0, "job=balances%s" % kp.token_note())
 
     if failed:
         log("结束：失败 %s" % ",".join(failed))
