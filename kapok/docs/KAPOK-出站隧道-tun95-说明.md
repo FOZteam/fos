@@ -117,7 +117,7 @@ FWF_KAPOK_CONNECT=sandbox-open.kapokmumian.com=127.0.0.1:18443,api.kapokmumian.c
 
 ---
 
-## 4. 当前状态（2026-12-10）
+## 4. 当前状态（2026-12-11）
 
 | 项 | 状态 |
 |---|---|
@@ -126,10 +126,11 @@ FWF_KAPOK_CONNECT=sandbox-open.kapokmumian.com=127.0.0.1:18443,api.kapokmumian.c
 | 测试（2026-12-08 记录） | ✅ KAPOK 客户端 50/50、沙箱联调 15/15、隧道 19/19 |
 | **沙箱**白名单 111.90.150.207 | ✅ 已生效。2026-12-08 经隧道端到端联调 7 步全部通过：token → 产品 → 开卡 → 卡详情 → 解密 → 充值 $20 → 流水 |
 | **生产**白名单 111.90.150.207 | ✅ 已生效。2026-12-09 宝塔本机直连生产成功（RPS 采集器拉卡、卡交易、账户流水）。2026-12-08 实测的 `403 text/html` 已不再出现 |
-| Mac 经隧道调**生产** | 未在本文档记录实测结果。要确认就在 Mac 跑第 5 节「白名单自查」的生产那一行，`400/401 application/json` 即放行 |
+| Mac 经隧道调**生产** | ✅ 2026-12-11 实测：kapok-loader 经本隧道在生产充值 $20 测试单 SUCCESS（三方对平），之后常驻在跑 |
+| **kapok-loader**（Mac，launchd `com.fos.kapok-loader`） | ✅ 2026-12-11 起走**同一条隧道**：`~/FOS/kapok-loader/.env` 的 `KL_KAPOK_CONNECT=` 与 `FWF_KAPOK_CONNECT=` 格式相同、指向同一个本机端口。用途：执行 ARS 写进 RPS 队列的充值单（`card/load`）与冻卡单（`card/freeze` + 卡详情）。**隧道断了 ⇒ 充值和冻卡都发不出去**（心跳 FAILED、`NOT_SENT_`，P148 / P149 报积压） |
 | 宝塔 RPS 采集器 | ✅ 2026-12-09 起在跑，直连生产、不经隧道：`rps_kapok_sync` 每小时（回看 48h）、`rps_kapok_sync_wide` 每天 03:37（回看 7 天）；每轮写心跳，库里 A14 监控（批次 C2） |
 | 沙箱幂等键实测（2026-12-10，Mac 经隧道，`scripts/kapok_sandbox_q.py idem`） | 同一 `idempotencyKey`、同一请求体对 `card/load` 重发：两次都 `200 SUCCESS`，第二次返回的 `transactionId` 与第一次相同，卡余额只涨一笔（2500 → 4500，单笔 2000），流水里只有 1 条 LOAD。只测了 1 次、只在沙箱；生产是否一致未测 |
-| 工作台 workers | 还**没接** KAPOK；隧道目前只有探针、联调和沙箱测试脚本在用 |
+| 工作台 workers | 还**没接** KAPOK；隧道的使用方：kapok-loader（生产，常驻）＋ 探针、联调和沙箱测试脚本 |
 
 ---
 
@@ -238,6 +239,7 @@ curl -sS -o /dev/null -w '%{http_code} %{content_type}\n' --connect-to sandbox-o
 ## 10. 回滚 / 彻底拆除
 
 需要 Owner 批准，按顺序做：
+0. Mac：先停 kapok-loader（`launchctl bootout gui/$(id -u)/com.fos.kapok-loader`），并告知 ARS 侧：之后 KAPOK 充值 / 冻卡单都没人执行，P148 / P149 会报积压。
 1. Mac：`bash ~/FOS/fwf/scripts/launchd/kapok_tunnel.sh uninstall`
 2. Mac：从 `~/FOS/fwf/.env` 删掉 `FWF_KAPOK_CONNECT=` 那一行，代码就恢复直连。前提是 Mac 当前的出口 IP 在白名单里，否则会 403。
 3. 宝塔（root 终端，一行一行执行）：`userdel -r kapoktun`。这会删掉账号和家目录，钥匙授权也一起删掉。
@@ -257,3 +259,4 @@ curl -sS -o /dev/null -w '%{http_code} %{content_type}\n' --connect-to sandbox-o
 | 2026-12-08 | 生产白名单：KAPOK 说已加，实测仍 403，等待确认 |
 | 2026-12-10 | 第 7、8 节更新：生产白名单已对宝塔生效；RPS 采集器在宝塔本机直连（只读、无私钥、自带凭据）；ARS 单独密钥对、Q14/Q26/Q27 待 KAPOK 答复 |
 | 2026-12-10 | 第 4 节更新：生产白名单已生效（宝塔直连 12-09 实测）；补 RPS 采集器运行状态；补沙箱幂等键实测结果（同键重发只记一笔、返回同一 transactionId） |
+| 2026-12-11 | 第 4 节：kapok-loader（Mac 常驻充值 / 冻卡执行程序）也走这条隧道，生产经隧道已实测；第 10 节拆除前先停 kapok-loader（kapok-loader 任务 C2） |
