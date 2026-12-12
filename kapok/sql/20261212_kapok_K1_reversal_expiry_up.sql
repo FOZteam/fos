@@ -148,6 +148,8 @@ begin
   if md5(v) <> c_md5 then
     raise exception 'K1 中止：投影器现行指纹 % 与核对时的 % 不同，请让开发者重新核对', md5(v), c_md5;
   end if;
+  c_old := replace(c_old, E'\r\n', E'\n');   -- 脚本粘贴时可能带 CRLF（Windows 编辑器），先统一成 LF
+  c_new := replace(c_new, E'\r\n', E'\n');
   if position(E'\r\n' in v) > 0 then
     c_old := replace(c_old, E'\n', E'\r\n');
     c_new := replace(c_new, E'\n', E'\r\n');
@@ -215,6 +217,8 @@ begin
   a_old := array[c_old1, c_old2, c_old3, c_old4];
   a_new := array[c_new1, c_new2, c_new3, c_new4];
   for i in 1..4 loop
+    a_old[i] := replace(a_old[i], E'\r\n', E'\n');   -- 脚本粘贴时可能带 CRLF（Windows 编辑器），先统一成 LF
+    a_new[i] := replace(a_new[i], E'\r\n', E'\n');
     if position(E'\r\n' in v) > 0 then
       a_old[i] := replace(a_old[i], E'\n', E'\r\n');
       a_new[i] := replace(a_new[i], E'\n', E'\r\n');

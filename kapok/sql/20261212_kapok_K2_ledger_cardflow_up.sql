@@ -189,6 +189,8 @@ begin
   if md5(v) <> c_md5 then
     raise exception 'K2 中止：P146 现行指纹 % 与核对时的 % 不同，请让开发者重新核对', md5(v), c_md5;
   end if;
+  c_old := replace(c_old, E'\r\n', E'\n');   -- 脚本粘贴时可能带 CRLF（Windows 编辑器），先统一成 LF
+  c_new := replace(c_new, E'\r\n', E'\n');
   if position(E'\r\n' in v) > 0 then
     c_old := replace(c_old, E'\n', E'\r\n');
     c_new := replace(c_new, E'\n', E'\r\n');
@@ -228,7 +230,7 @@ select obj, ok, detail from k, l, f, lateral (values
      (select string_agg(attname || ':' || format_type(atttypid, atttypmod), ',' order by attnum)
         from pg_attribute where attrelid = 'dtl.v_account_ledger_daily'::regclass and attnum > 0)
      = 'ads_id_norm:text,ledger_date:date,recharge_amount:numeric,fee_amount:numeric,spend:numeric,spend_currency:text,'
-       'is_non_usd_account:boolean,card_balance_net:numeric,clearing_amount:numeric,refund_amount:numeric,'
+       'is_non_usd_account:boolean,card_balance_net:numeric(18,6),clearing_amount:numeric,refund_amount:numeric,'
        'auth_cancel_amount:numeric,card_payment_net:numeric,card_cancel_amount:numeric,deposits_net:numeric,'
        'card_create_in:numeric,card_return_out:numeric,card_cancel_out:numeric', null),
   ('6 P146 has check 4',          position('loading_unmapped' in pg_get_functiondef('ops.assert_kapok_mapping(uuid)'::regprocedure)) > 0, null)

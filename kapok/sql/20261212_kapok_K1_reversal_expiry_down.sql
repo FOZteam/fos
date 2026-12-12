@@ -61,6 +61,8 @@ begin
     raise exception 'K1 回滚中止：% 现行指纹 % 与 K1 之后的 % 不同，请让开发者重新核对', c_sig, md5(v), c_md5;
   end if;
   for i in 1..array_length(a_old, 1) loop
+    a_old[i] := replace(a_old[i], E'\r\n', E'\n');   -- 脚本粘贴时可能带 CRLF（Windows 编辑器），先统一成 LF
+    a_new[i] := replace(a_new[i], E'\r\n', E'\n');
     if position(E'\r\n' in v) > 0 then
       a_old[i] := replace(a_old[i], E'\n', E'\r\n');
       a_new[i] := replace(a_new[i], E'\n', E'\r\n');
@@ -125,6 +127,8 @@ begin
     raise exception 'K1 回滚中止：% 现行指纹 % 与 K1 之后的 % 不同，请让开发者重新核对', c_sig, md5(v), c_md5;
   end if;
   for i in 1..array_length(a_old, 1) loop
+    a_old[i] := replace(a_old[i], E'\r\n', E'\n');   -- 脚本粘贴时可能带 CRLF（Windows 编辑器），先统一成 LF
+    a_new[i] := replace(a_new[i], E'\r\n', E'\n');
     if position(E'\r\n' in v) > 0 then
       a_old[i] := replace(a_old[i], E'\n', E'\r\n');
       a_new[i] := replace(a_new[i], E'\n', E'\r\n');

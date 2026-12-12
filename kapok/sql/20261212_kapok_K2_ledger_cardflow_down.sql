@@ -128,6 +128,8 @@ begin
   if md5(v) <> c_md5 then
     raise exception 'K2 回滚中止：P146 现行指纹 % 与 K2 之后的 % 不同，请让开发者重新核对', md5(v), c_md5;
   end if;
+  c_old := replace(c_old, E'\r\n', E'\n');   -- 脚本粘贴时可能带 CRLF（Windows 编辑器），先统一成 LF
+  c_new := replace(c_new, E'\r\n', E'\n');
   if position(E'\r\n' in v) > 0 then
     c_old := replace(c_old, E'\n', E'\r\n');
     c_new := replace(c_new, E'\n', E'\r\n');
