@@ -236,6 +236,97 @@
 
 ## 9. 还没收尾的（K3–K6 相关）
 - D1 的其他 12 处 KAPOK 排除，在万卡停后是否还合理，待只读复查。
-- `cvm.mv_customer_month` 的 KAPOK 成本口径（见 7.3）。
+- ~~`cvm.mv_customer_month` 的 KAPOK 成本口径（见 7.3）。~~ 已由 K8 处理（见第 11 节）。
 - 事实表函数的执行权限（见 8.4）。
-- 下一轮断言跑批：确认 P146 ④ PASS、P147 ⑦ PASS。
+- ~~下一轮断言跑批：确认 P146 ④ PASS、P147 ⑦ PASS。~~ 2026-12-14 06:30 跑批确认：P146 ④ `loading_unmapped` PASS（另有 19 张 AMS 未登记的卡只计数）、P147 ⑦ `account_txn_type` PASS。
+
+---
+
+## 10. K7 · 万卡休眠开关（自动恢复）
+
+### 10.1 起因
+- 万卡最后一笔业务交易 2026-12-11 23:08 UTC，最后一次入库 2026-12-12 00:00 UTC；主卡平台已改为 KAPOK，万卡留作备用。
+- 万卡停了以后，「万卡断供」类监控每天都在报警（体检 CRIT/WARN、看门狗、DQ、RAW_SOURCE_GAP、P143、A14、A1 卡资料停更），会把真正的问题淹掉。
+
+### 10.2 改了什么
+- 新建开关表 `ops.source_dormancy`（只有 postgres 能读写），登记「万卡自 2026-12-12 01:00 UTC 起休眠」。
+- 新建 3 个只读函数：`ops.wanka_dormant()`、`ops.wanka_dormant_label()`、`ops.wanka_dormancy_resumed()`（执行权限只给 postgres、service_role、fm_rps_app）。
+- 7 个函数只在「万卡休眠中」时降级，其他逻辑不动：
+  - `health.collect_freshness()`：万卡两行 CRIT/WARN → INFO；开关没清但万卡恢复 → 另报 WARN `wanka_dormancy:resumed`。
+  - `ops.watchdog_selfcheck()`：万卡采集判健康，说明里带休眠说明。
+  - `public.run_data_quality_checks(...)`：万卡 0 笔 ERROR → INFO；入库间隔 WARNING → INFO。
+  - `public.refresh_alert_job_failure_issues()`：不开万卡 RAW_SOURCE_GAP。
+  - P143 `ops.assert_onecard_wide_backfill()`：两项判 PASS，原判定写进说明。
+  - A14 `ops.assert_pipeline_heartbeat()`：万卡产出表陈旧不再抬 WARN。
+  - A1 `ops.assert_freshness()`：`raw.onecard_card_profile_history` 判 PASS。
+- 自动恢复：「休眠」= 开关表有万卡行，且 dormant_since 之后没有新的万卡交易入库（KAPOK 投影行不算）。万卡再有一笔入库，7 处立即恢复原判定；清开关：`delete from ops.source_dormancy where source = 'wanka';`
+- 脚本：`kapok/sql/20261214_kapok_K7_wanka_dormancy_up.sql` / `_down.sql`（提交 `d9311c3`）。
+
+### 10.3 执行结果
+- Owner 于 2026-12-14 04:38:44 UTC 执行，自检 6 列全 true；只读复核 7 个函数指纹与预期一致，开关行在，判为休眠、未误报恢复。
+- 05:05 `daily-recon-d1-rerun` 成功，12-13 对账补上（v1，1,575 行）；DQ 的 `raw_onecard_txn_count`、`onecard_ingest_gap_minutes` 为 INFO 并带休眠说明；没有新开万卡 RAW_SOURCE_GAP / INPUT_NOT_READY。
+- 看门狗 05:17、06:17 都成功；`onecard_txn_ingest` is_unhealthy=false，05:17 发了「✅ 已恢复」（预期内）。
+- 06:30 断言跑批：P143 两项 PASS（说明里保留原判定）；A14 `onecard_txn_from_funds_ledger` PASS；A1 `raw.onecard_card_profile_history` PASS。
+- 同一轮里仍未处理的：A13 卡费表 FAIL（无费日被当缺口，由 K8 改为事件驱动）、P146 `spending_unmapped` WARN（1 张卡备注格式不对）、P147 `unpaired_reversal` WARN（2 笔 $1 冲正）。
+
+---
+
+## 11. K8 · KAPOK 卡成本口径与万卡一致；P150；A13 卡费表改为事件驱动
+
+### 11.1 起因
+- 万卡的卡成本分两种：买卖价差（公司成本，cvm 按客户实付分摊，只做分析）；卡手续费（开卡/授权等，只进内部卡台账 `dtl.onecard_fees_attributed_daily`，不进客户账单、不进 cvm）。
+- KAPOK 上线后有三处不一致：
+  - cvm 仍按万卡价差（约 2.55%）算 KAPOK 实付的成本，算高了。
+  - 收入视图把开卡费、小额费也计为成本（K5）。
+  - KAPOK 开卡费没进内部卡台账。
+- A13 一直对卡费表报「缺口」。实际是没有收费的日子本来就没有行，不是丢数。
+- Owner 决定：
+  - 入金费进 cvm；开卡费只进内部卡台账，与万卡一致。
+  - A47 低毛利阈值维持万卡口径。
+  - 小额费先不算。
+
+### 11.2 改了什么（一个 DO 块，含时间闸、指纹核对、锚点核对、级联链封闭检查、试跑）
+- `dtl.revenue_params` 加 `kapok_deposit_fee_rate = 0.005`（valid_from 2026-12-01；12-07 起 16 笔入金实测全部 0.5%）。
+- 新建 2 个视图，只有 postgres 能读：
+  - `dtl.v_kapok_payment_daily`：每个广告户每天的 KAPOK 实付（CLEARING − REFUND）。取数、归户、UTC 日切与事实表 ETL 一致。
+  - `dtl.v_kapok_issuance_fee_attributed`：开卡费逐笔归卡、归户。开卡费流水不带卡号，所以按时间顺序与 12-07 起新建的卡一一配对，间隔须在 −120～900 秒内；卡归户规则同 K2。
+- `party.v_party_profit_daily`：
+  - `onecard_tax` = (实付 − KAPOK 部分) × 万卡价差 + KAPOK 部分 × 入金费率；`fm_ads_tax_profit` 随之变化。
+  - 末尾加 `kapok_paid` 列。KAPOK 部分按广告户·天取，不超过当天实付。
+- `cvm.mv_customer_month`：`cost_onecard_tax_accrued` / `_actual` 按「KAPOK 占比 × 入金费率 + 其余 × 价差」算。
+  - 占比用该客户当月 KAPOK 实付 / 实付；该客户当月没有正实付时，用全体客户当月的占比。
+  - 物化视图改定义只能删了重建，所以连同下游 10 个视图按原定义重建，权限（含 grant option）、表注释、列注释、2 个索引原样恢复。
+- `dtl.v_revenue_monthly`：KAPOK 卡成本只算 `DEPOSIT_FEE`。
+- `dtl.refresh_onecard_fees_attributed()`：内部卡台账并入已归户的 KAPOK 开卡费（与万卡同一 (账户, 日) 时相加）。
+- P147 ⑦ 只改说明文字，判定不变。
+- 新断言 P150 `ops.assert_kapok_fee_attribution`（登记 sort_order 1347，只有 postgres 能执行），4 项均为 WARN：
+  - ① 入金费率与参数不符；
+  - ② 新收费类型；
+  - ③ 开卡费入库 3 小时仍配不上卡，或一卡两笔；
+  - ④ 已归户开卡费没进内部卡台账。
+- A13：卡费表 `daily_continuity_expected = false`，并写了依据。
+- 改动前的定义、权限、注释存进 `ops.kapok_k8_backup`（只有 postgres 能读写）。回滚脚本 `_down.sql` 靠它恢复，恢复完删表。
+- 脚本：`kapok/sql/20261214_kapok_K8_kapok_fee_cost_up.sql` / `_down.sql`（提交 `55f62b4`）。
+
+### 11.3 执行前验证
+- 生产只读试算新 party 视图：6,328 行一一对应，非成本列 0 差异；成本有变化的 52 行都有 KAPOK 实付。
+- 生产只读试算新 cvm：540 行一一对应，非成本列 0 差异，12 月以前 0 差异。
+- 本地 PostgreSQL 16 模拟库（party 视图、cvm 的定义指纹与生产一致）测了以下场景，全部符合预期：
+  - up：成本按手算一致，11 个对象权限、注释、索引与改前相同；
+  - down：完全恢复；
+  - 重复执行、指纹不符、有链外依赖、试跑失败时都整块中止、什么都不改；
+  - Windows 换行粘贴可以正常执行。
+
+### 11.4 执行结果
+- 第一次执行在 UTC 06:39 因 `lock_timeout` 整块中止，什么都没改：06:30 的断言跑批（约 20 分钟，整批一个事务）占着 party 视图和 cvm 的读锁。
+  - 以后改 cvm 链：避开 UTC 00/06/12/18 点的 :30～:55；执行前先查 `pg_stat_activity` 里没有 `ops.run_all` 在跑。
+- Owner 于 UTC 07:38 重新执行，自检 10 列全 true。
+  - 12 月 cvm 实际卡成本 2,671.51（原 3,462.44），计提 2,297.47（原 3,026.45），与执行前试算一致。
+  - 12 月收入视图卡成本 2,513.84（不再计开卡费 $105、小额费 $0.30）。
+- 开发者只读复核：
+  - cvm 链 11 个对象和 party 视图的权限、表注释、列注释与备份逐一相同，索引相同。
+  - cvm 540 行；07:38 刷新日志 ok（A41b 新基线）。
+  - 新视图、备份表只有 postgres 能读；P150 只有 postgres 能执行，已登记启用。
+  - 开卡费 105 笔都配上了卡：67 笔 EFFECTIVE、9 笔 BEFORE_FIRST_MAPPING 已进台账（76 笔、$76）；29 笔的卡还没映射广告户，暂不进台账。
+  - 近 30 分钟没有失败的定时任务，没有挂起事务。
+- P150 和 A13 的首轮正式结果，待 12:30 断言跑批确认。
