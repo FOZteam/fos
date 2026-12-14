@@ -14,8 +14,15 @@
 | K1 | 2026-12-12 | `kapok/sql/20261212_kapok_K1_reversal_expiry_up.sql` / `_down.sql` | 冲正配对新增「约 96 小时授权到期释放」规则；投影器和 P147 改用同一个配对函数；P147 新增第 ⑥ 项 | ✅ 生产已执行并核对 |
 | K2 | 2026-12-12 | `kapok/sql/20261212_kapok_K2_ledger_cardflow_up.sql` / `_down.sql` | KAPOK 卡的充值、退回按卡的归属记进内部卡台账 `dtl.v_account_ledger_daily`；P146 新增第 ④ 项 | ✅ 生产已执行并核对 |
 | 断言预算 | 2026-12-13 | `ops/sql/20261213_ops_assertions_budget_up.sql` / `_down.sql` | cron `ops-assertions` 预算 1100s → 1500s，超时 30min → 35min | ✅ 生产已执行并核对 |
+| K3 | 2026-12-14 | `kapok/sql/20261214_kapok_K3_recon_ready_include_kapok_up.sql` / `_down.sql` | 每日对账就绪检查把 KAPOK 交易算进去（万卡停后不再因「0 笔」卡住对账） | ✅ 生产已执行并核对 |
+| K4 | 2026-12-14 | `kapok/sql/20261214_kapok_K4_p146_loading_ams_up.sql` / `_down.sql` | P146 第 ④ 项只报「AMS 已分配给客户、却归不了户」的充值 | ✅ 生产已执行并核对 |
+| K5 | 2026-12-14 | `kapok/sql/20261214_kapok_K5_revenue_kapok_fee_up.sql` / `_down.sql` | 收入视图发卡成本 = 万卡价差 × 万卡清算占比 + KAPOK 实际费用；P147 新增第 ⑦ 项 | ✅ 生产已执行；自检由开发者只读核对代替（见 7.4） |
+| K6 | 2026-12-14 | `kapok/sql/20261214_kapok_K6_fact_exclude_kapok_cancel_up.sql` / `_down.sql` | 事实表 `card_payment_net` 不再扣 KAPOK 撤销（与正式对账一致），余额不变 | ✅ 生产已执行；自检由开发者只读核对代替（见 8.4） |
 
-相关提交：`cb1beef`（K1/K2 首版）、`9bad09a`（K1/K2 修 CRLF 锚点 + K2 自检第 5 行期望值）、`344d7d7`（断言预算）。
+相关提交：`cb1beef`（K1/K2 首版）、`9bad09a`（K1/K2 修 CRLF 锚点 + K2 自检第 5 行期望值）、`344d7d7`（断言预算）、`dab60f5`（K3）、`28666c3`（K4）；K5/K6 与本节记录同一次提交。
+
+> **在 Supabase SQL Editor 执行脚本的注意事项（2026-12-14 实测）**：编辑器不保留跨语句的会话状态，也不把整份脚本当成一个事务。
+> 临时表在下一条语句里就不见了（不管有没有 `on commit drop`）。所以改动要放在同一个 DO 块里才是原子的，自检不能依赖临时表。K5、K6 的末尾自检因此报「临时表不存在」，改动本身已生效。
 
 ---
 
@@ -139,6 +146,96 @@
 ---
 
 ## 4. 还没收尾的（与上面三批直接相关）
-- P146 第 ④ 项的判断条件要不要改（见 2.5），待 Owner 定。
+- ~~P146 第 ④ 项的判断条件要不要改（见 2.5）~~：已由 K4 处理（见第 6 节）。
 - 两个物化视图刷新（`refresh_mv_ar_created_attr` :28、`refresh_mv_ar_reject_events_attr` :26）在 UTC 0/6/12/18 点和断言跑批同时开跑，常超时（下一小时自动恢复）。要不要把其中一边挪开，待定。
 - 「KAPOK 授权约 96 小时后自动释放」是不是固定规则、已扣款的授权会不会被撤销，要问 KAPOK 客服确认。
+
+---
+
+## 5. K3 · 每日对账就绪检查把 KAPOK 算进去
+
+### 5.1 起因
+- 2026-12-14 RPS 看板 KPI 全是 0。cron 33 `daily-recon-main` 在 UTC 01:05、01:15 两次失败：`check_daily_recon_inputs_ready` 报「原始交易 0 笔，输入没就绪」。
+- 原因：D1 给这个检查加了「排除 `KAPOK:PROD`」。万卡 12-11 23:08 UTC 之后没有交易，只剩 KAPOK，于是 12-13 被判成 0 笔。
+
+### 5.2 改了什么
+- `public.check_daily_recon_inputs_ready(date)` 去掉 `and merchant_id is distinct from 'KAPOK:PROD'`，恢复到 D1 之前的原文。
+- 指纹 `7640d1f80b323487f172c605ee3346fc` → `fd27a5731d24c366f6a9838dc159b159`（就是 D1 之前的原始指纹）。
+
+### 5.3 执行结果
+- Owner 执行，自检 3 行 true。只读复核：12-13 判为就绪，权限不变。
+- 其他 12 处 D1 排除在万卡停后是否还合理，尚未逐一复查（见第 9 节）。
+
+---
+
+## 6. K4 · P146 第 ④ 项改为和 AMS 登记交叉比对
+
+### 6.1 起因
+- P146 ④ 对「近 7 天有充值、归不了户」的 KAPOK 卡一律 WARN。12-14 有 16 张、$1,795，全是备注没写账户号、AMS 也没登记的卡；按 Owner 规则（见 2.5）不是客户卡，但 WARN 天天亮，会淹掉真正要处理的情况。
+
+### 6.2 改了什么（只改 `ops.assert_kapok_mapping(uuid)` 第 ④ 段）
+- 只对 AMS 已分配给客户的卡报 WARN。AMS 登记取 `dtl.account_customer_history_synced`（每小时整点同步的副本），条件：deepsea = Kapok；payment_card（可能是「a, b」多个尾号）含这张卡的尾号；分配期覆盖充值日。
+- 不比 BIN：AMS 的 card_type 是手填的，4560、4853 实为 524964 卡却登记成 22346703。代价：同尾号的非客户卡可能误报（只会多报，不会漏报）。
+- 其他归不了户的卡只在说明里计数（「另有 N 张 AMS 没登记、$X」）。AMS 副本超过 3 小时没同步 → 本项 WARN。
+- 指纹 `7a34cc803883a1e5f371be4411655e30` → `dd55c59b6fb8a7cad1949de2a06c886d`。
+
+### 6.3 执行结果
+- 生产回放：7029/4853/4560 当时归不了户的 6 笔充值全部命中；12-14 那 16 张卡 0 张命中。
+- Owner 执行，自检 4 行 true；只读复核指纹为 dd55c59b。下一轮断言跑批确认 ④ 为 PASS（待核）。
+
+---
+
+## 7. K5 · 收入视图的发卡成本按「万卡价差 + KAPOK 实际费用」算；P147 第 ⑦ 项
+
+### 7.1 起因
+- `dtl.v_revenue_monthly`（对外出数）的 `onecard_tax_cost` = max(消耗 − 返点已用 − 退回 − 万卡退款, 0) × (1.005/0.98 − 1)，即全部消耗按万卡 2.551% 价差计成本。
+- 12 月起大部分消耗走 KAPOK。KAPOK 充值不收价差，实际费用在账户流水里：DEPOSIT_FEE（0.5%）、CARD_ISSUANCE_FEE（$1/张）、SMALL_TICKET_FEE。截至 12-14 共 $436.80。
+
+### 7.2 改了什么（方案 A）
+- `onecard_tax_cost` = 原公式 × 当月万卡清算占比 + 当月 KAPOK 费用。
+  - 万卡清算占比 = `raw.raw_onecard_transactions` 当月（UTC）SUCCESS CLEARING 里万卡金额 / 全部金额；当月没有清算按 1；万卡全停后为 0。
+  - KAPOK 费用 = `raw.raw_kapok_account_txn` 当月（UTC）SUCCESS、USD、类型以 `_FEE` 结尾的合计。
+- `net_revenue`、`gross_profit` 随之变化；列名、列顺序、权限都不变。
+- P147 新增第 ⑦ 项 `account_txn_type`（WARN）：近 30 天账户流水出现已知 6 类以外的类型或非 USD。新的 `_FEE` 会自动计入视图，但要人确认；不以 `_FEE` 结尾的新收费项不会计入，要改视图。
+- 指纹：视图 `d2fd780db2ebf74deea02620196f4fce` → `cfa058658876c6572f1e5c3780c08de6`；P147 `467dfe7529a74eba2c5c7142f0d1535c` → `90460482bf5f6b25488334e5873b59cf`。
+
+### 7.3 不在范围
+- `cvm.mv_customer_month` 的按客户价差成本（`cost_onecard_tax_*`）仍按万卡价差算，另行跟进。
+- 收入视图里消耗按 spend_date 归月、清算按 UTC 归月，月份口径本来就不完全一致，K5 没改。
+
+### 7.4 执行结果
+- Owner 执行。末尾自检报「_k5_old 不存在」（见总表下的注意事项），改动已生效。
+- 开发者只读核对（用旧视图原文在生产上重算，与新视图逐月逐列比）：18 个月行数一致；其他列 0 处差异；12 月以前发卡成本、净收入、毛利 0 处差异；净收入、毛利只随发卡成本变；12 月发卡成本 3019.09 → 2609.84；4 个只读角色权限都在；没有挂起的事务。
+- P147 ⑦ 首轮结果待下一次断言跑批确认（预期 PASS）。
+
+---
+
+## 8. K6 · 事实表 card_payment_net 不再扣 KAPOK 撤销
+
+### 8.1 起因
+- KAPOK 的 APPROVED 冲正都投影成 AUTH_CANCEL。被冲正的授权（$1 验卡、约 96 小时到期释放）投影器本来就不写 CLEARING（P147 ⑥ 保证）；只有和 Meta 账单配上的授权才有 CLEARING。所以 KAPOK 撤销没有清算可抵，再从净额里减就是少算。
+- **生产对账走的是 `daily_recon_job_runner` → `run_recon_day_staged`**，它的 `card_payment_net` 取清算分配金额，本来就不减撤销（12-12 的 9 行实证：正式金额 = 清算）。旧的 `run_recon_day` 没有排进任何定时任务。
+- 只有事实表 `fact_onecard_financial_daily` 减了：影响卡台账、客户月成本、收入视图 `onecard_paid`、每日利润、`v_unattributed_spend`、`aos.v_financial_daily`、`v_billing_gap_detection`。`diagnose_recon_stage_build_candidates` 只读事实表的余额，不受影响。
+- 2 笔配不上的 $1 冲正，对应授权也没有 CLEARING，同样不该减。
+
+### 8.2 改了什么（只改 `public.etl_refresh_fact_onecard_financial_daily(date,date)` 两处）
+- `auth_cancel_amount` 只统计万卡撤销（`and not is_kapok`）。
+- `kapok_balance_out` 不再抵 AUTH_CANCEL（只抵 REFUND），`card_balance_net` 每一行不变。
+- 改完重算 2026-12-05 ～ UTC 今天+5。投影器、P147、ARS、撤销状态视图、无参版本都不动；万卡口径和 4 个旧视图（`v_card_payment_net_daily`、`payment_mode_daily`、`report_recon_txn_evidence`、`fact_onecard_txn_clean`）不改。
+- 指纹 `7427abbb6cc2fe896acd18f6c8e5f259` → `ca7a018b597a43e89d292613853023f5`。
+
+### 8.3 以后的边界
+- 若出现「冲正配不上 + 对应授权有 CLEARING」，事实表和正式对账都不减撤销，会多算；P147 ⑤ 会 WARN，由开发者看。
+
+### 8.4 执行结果
+- Owner 执行（UTC 03:53 用新函数重算）。末尾自检报「_k6_old 不存在」，改动已生效。
+- 开发者只读核对（从原始交易按事实表规则重算后逐行比）：12-05 起 582 行，与事实表一致；卡余额 0 行变化；`auth_cancel_amount` 每行只剩万卡撤销；`card_payment_net` 0 行不符；加回 42 行、$46。12 月卡台账支付净额与收入视图 `onecard_paid` 都是 135,865.57。
+- 顺带发现（原有问题，未改）：事实表函数对 anon、authenticated、PUBLIC 开放执行权限，建议并入「收回 anon 权限」一起处理。
+
+---
+
+## 9. 还没收尾的（K3–K6 相关）
+- D1 的其他 12 处 KAPOK 排除，在万卡停后是否还合理，待只读复查。
+- `cvm.mv_customer_month` 的 KAPOK 成本口径（见 7.3）。
+- 事实表函数的执行权限（见 8.4）。
+- 下一轮断言跑批：确认 P146 ④ PASS、P147 ⑦ PASS。
