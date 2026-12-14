@@ -235,7 +235,7 @@
 ---
 
 ## 9. 还没收尾的（K3–K6 相关）
-- D1 的其他 12 处 KAPOK 排除，在万卡停后是否还合理，待只读复查。
+- ~~D1 的其他 12 处 KAPOK 排除，在万卡停后是否还合理，待只读复查。~~ 2026-12-14 只读复查完成，见第 12 节。
 - ~~`cvm.mv_customer_month` 的 KAPOK 成本口径（见 7.3）。~~ 已由 K8 处理（见第 11 节）。
 - 事实表函数的执行权限（见 8.4）。
 - ~~下一轮断言跑批：确认 P146 ④ PASS、P147 ⑦ PASS。~~ 2026-12-14 06:30 跑批确认：P146 ④ `loading_unmapped` PASS（另有 19 张 AMS 未登记的卡只计数）、P147 ⑦ `account_txn_type` PASS。
@@ -330,3 +330,71 @@
   - 开卡费 105 笔都配上了卡：67 笔 EFFECTIVE、9 笔 BEFORE_FIRST_MAPPING 已进台账（76 笔、$76）；29 笔的卡还没映射广告户，暂不进台账。
   - 近 30 分钟没有失败的定时任务，没有挂起事务。
 - P150 和 A13 的首轮正式结果，待 12:30 断言跑批确认。
+
+---
+
+## 12. D1 复查；K9 · KAPOK 原始表纳入数据契约，收回 dtl 函数的 PUBLIC 执行权
+
+### 12.1 D1 其他 12 处 KAPOK 排除的复查结论（2026-12-14，只读）
+- 11 处仍合理：
+  - 新鲜度、看门狗、数据质量、告警刷新、P143：这些是万卡专用监控，K7 已加休眠降级；KAPOK 有自己的 5 条心跳。
+  - P105：KAPOK 没有万卡的 txnTime 字段。
+  - fact 余额：K6 已改。
+  - profile_history：`fm.card_directory()` 有 KAPOK 分支。
+  - 映射源：KAPOK 靠备注认号。
+  - 万卡入库视图、万卡入库证人：本来就只针对万卡。
+- 第 11 处 P97（卡实扣地板）：
+  - 公式依赖万卡的 CREATE_CARD/RECHARGE，排除 KAPOK 是对的，但 KAPOK 因此没有同类检查。
+  - 只读统计：KAPOK 已销卡 30 张，装载 $3,456、退回钱包 $3,438，一生净授权只有 $16；30 张卡余额都是 0。
+  - 按「装载 − 退回 − 授权 + 冲正 = 余额」核对：28 张对平，2 张各差 $1。这 2 张都是「先有一笔 $1 授权，约 4 天后冲正」，疑似 P147 已知的 2 笔 $1 未配对冲正，未逐笔核对。
+  - 结论：规模太小，暂不做 KAPOK 版 P97。等已销卡净授权累计到 Owner 定的门槛再评估，公式改用上面的卡账守恒。
+- dtl 复查：
+  - 口径上没有发现漏算或重复算 KAPOK。
+  - 外部角色没有 dtl 的 schema 使用权，从 API 进不来。
+  - 有两处缺口，由 K9 处理：KAPOK 原始表没登记数据契约；11 个函数带 PUBLIC 执行权。
+- 「给 kapok_txn_projector / kapok_loader / kapok_sync_wide 补证人」不做，原因：
+  - 投影没有新交易时本来就不写行；
+  - loader 只在有充值请求时才写；
+  - sync_wide 与 sync 写同一批表，没有能区分两者的列。
+  - 加证人只会在没业务时误报，原登记说明里已写明。
+- 另记一处更正：A13 只检查日期类型的时间列，KAPOK 表用的是 timestamptz，本来就不在 A13 范围内。
+
+### 12.2 K9 改了什么（`20261214_kapok_K9_kapok_contract_dtl_acl_up.sql`，一个 DO 块）
+1. `ops.data_contract` 登记 7 张 KAPOK 原始表：
+   - 读取方式都是 `not_client_read`；`disposition_note` 带「K9 登记」标记，回滚靠这个标记识别。
+   - 新鲜度阈值按 2026-12-09 起近 6 天的实测到达间隔定：
+
+   | 表 | tier | 时间列 | 阈值 |
+   |---|---|---|---|
+   | raw.raw_kapok_card_txn | money | first_seen_at | 12 小时（实测最大间隔 2 小时） |
+   | raw.raw_kapok_account_txn | money | first_seen_at | 48 小时（实测最大间隔 12 小时） |
+   | raw.kapok_card_note_history | money | last_seen_at | 3 小时（同 A14 kapok_sync） |
+   | raw.kapok_card_balance_latest / raw.kapok_wallet_latest | dashboard | observed_at | 30 分钟（同 A14 kapok_balance） |
+   | raw.kapok_card_balance_snapshot / raw.kapok_wallet_snapshot | diagnostic | observed_at | EMPTY_IS_OK（余额不变不写行） |
+
+2. 3 张 money 表补全 47 列注释。C8 规则要求 money 层每列都有注释，不补的话 C8 会变差。
+3. 11 个 dtl 函数（含会写数据的 `dtl.replace_account_customer_history(jsonb)`）收回 PUBLIC 执行权：
+   - 原来靠 PUBLIC 执行、且有 dtl 使用权的 8 个角色改为显式授权：fm_looker、fm_plan_ro、fm_rps_app、fm_service、retool_reader、service_role、supabase_etl_admin、supabase_read_only_user。
+   - 依赖这些函数的 31 个视图，读取它们的角色都在这 8 个里。
+   - dtl 其余 47 个函数早已收回 PUBLIC。
+4. 保护措施：
+   - 时间闸同 K8，另外 UTC 00/06/12/18 点的 :38–:55 也拒绝执行，`ops.run_all` 在跑时拒绝执行。
+   - 执行前核对：契约行不存在、列注释为空、函数权限与核对时逐项相同、anon 能执行的 dtl 函数正好是这 11 个、dtl 使用权角色与核对时相同。
+   - 改完后试跑 A1、A9、A9b（断言记录全部回滚），7 张表须全部 PASS；B3、C8 按规则直接核对。
+
+### 12.3 执行前验证
+- 本地 PostgreSQL 16 模拟库测了以下场景，全部符合预期：
+  - up：自检 6 列全为 true，断言表没有残留；
+  - up 后 down：权限、契约表、注释与执行前完全一致；
+  - 重复执行、回滚两次、权限与核对时不一样、试跑 A1 FAIL（卡交易 13 小时无新数据）时，都整块中止、什么都不改；
+  - Windows 换行粘贴可以正常执行。
+
+### 12.4 执行结果
+- Owner 于 UTC 08:10:52 执行成功。
+- 随后又出现一次主键冲突报错（`data_contract_pkey`）：这是第二次执行，与第一次几乎同时开始，开始时第一次还没提交，所以「已执行过」检查没拦住；它整块撤销，没有改动任何东西。原因最可能是 Run 点了两次。
+- 开发者只读复核：
+  - 7 行契约都在；raw 层未登记表 0 张；47 列注释齐全。
+  - anon、authenticated 能执行的 dtl 函数都是 0 个。
+  - 11 个函数都是 9 个显式授权（postgres + 8 个角色），授权者 postgres，不能转授。
+  - 试跑断言没有残留；没有挂起会话或在等锁的会话。
+- A1、A9、B3、C8 的首轮正式结果，待 12:30 断言跑批确认。
