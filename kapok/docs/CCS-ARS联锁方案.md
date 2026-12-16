@@ -97,8 +97,8 @@ exists (select 1 from aos.cancel_lock l where l.card_no = r.card_id and l.releas
 |---|---|---|---|
 | ① | kapok-loader `sql/0006_claim_ccs_lock_up/down.sql` | `fm.kapok_load_claim` 新单分支加 `CCS_LOCKED`。**✅ 12-16 已执行（自检 8/8，开发者只读复核通过；见 RPS-迁移变更记录 §14）** | Owner 在 Supabase SQL Editor（RPS）粘贴执行 |
 | ② | kapok-loader 同一迁移（已并入 0006，✅ 12-16 已执行） | 新增 `fm.kapok_load_inflight(p_card_id text) returns int`：只返回计数，不返回金额和单号；只授给 `fm_service` | 同上 |
-| ③ | ARS 迁移 `0073_fm_chargeable_ccs_lock.sql` | 改视图。**12-16 已写，本地 PG16 回放 73 个迁移通过、视图拦锁定卡实测通过；未提交、未落库** | 同上 |
-| ④ | ARS `store.py` / `card_state.py` / `shadow.py` / `alerts.py` / `overnight.py` / `auto_freeze.py` / 测试 | C 层的代码。**12-16 已写（ARS 本地分支 `ccs/d6-ccs-lock-1216`），ruff 通过、mypy 无新增；pytest 全套与改动前基线逐条对比无新增失败（新增 9 条全过，含 parity）；未提交、未发版** | ARS 发版（避开北京时间 20:25–23:45） |
+| ③ | ARS 迁移 `0073_fm_chargeable_ccs_lock.sql` | 改视图。**12-16 已写，本地 PG16 回放 73 个迁移通过、视图拦锁定卡实测通过；✅12-16 已提交并由 Owner 在 RPS 执行，复核通过** | 同上 |
+| ④ | ARS `store.py` / `card_state.py` / `shadow.py` / `alerts.py` / `overnight.py` / `auto_freeze.py` / 测试 | C 层的代码。**12-16 已写（ARS 本地分支 `ccs/d6-ccs-lock-1216`），ruff 通过、mypy 无新增；pytest 全套与改动前基线逐条对比无新增失败（新增 9 条全过，含 parity）；✅12-16 已合 main（`2dbd7aa`）并发版，0073 已执行，详见 RPS-迁移变更记录 §15** | ARS 发版（避开北京时间 20:25–23:45） |
 | ⑤ | CCS | A 层执行顺序。这一项本来就在 §7.5 的「KAPOK 执行通道」里 | CCS 发版 |
 
 **实施前要查清的事**（2026-12-16 只读核对）：
