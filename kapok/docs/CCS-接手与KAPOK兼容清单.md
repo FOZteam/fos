@@ -164,6 +164,11 @@
 - **卡上有余额不能注销**：Owner 12-16 向 AM 负责人确认，KAPOK 后台注销有余额的卡会被拒并提示先转出（后台操作经验；API 是否同样拒绝未实测，按同样处理）。所以注销本身不会吞钱，「先转出再注销」是必需步骤。
 - **同键重发返回第一次的结果**：KAPOK 书面答复（`nexmax63/kapok-loader` docs/10-参考/KAPOK答复记录.md）：同一个 idempotencyKey 重发返回第一次的响应，键与 client_id 组成永久唯一索引；12-11 沙箱实测 card/load 同键重发返回原 transactionId、余额只加一次（kapok-loader ADD O-2）。
 - **`balance.frozen` 可忽略，`available` 已扣除授权占用**（同一答复）。
+- **Owner 12-16 补充（据 KAPOK 使用经验）**：
+  - 注销后再来的退款，退进 KAPOK 钱包（不丢）；
+  - 已注销的卡不能再注销；
+  - 冻结 / 风控拦截 / 未激活的卡不能转出、也不能注销；要清余额只能先转出、再冻结。
+  - 推论：FROZEN 卡要先解冻才能转出和注销；凡是要交给 CCS 的卡，都不要先冻结（与万卡时 #81「冻结卡转人工」、手册「旧卡不要冻结」同理）。Missing 户「先冻结」的做法，在 KAPOK 下要先转出再冻结。
 - **限频**：按出口 IP 5 QPS，429 不带 Retry-After。
 - **执行通道已存在**：kapok-loader 是 Mac 上常驻的 KAPOK 写操作程序（私钥不离开 Mac，出口经 SSH 隧道走宝塔固定 IP），从 RPS 队列 claim / report。CCS 的转出、注销可以照这个模式扩展，不用另起一套。
 
@@ -178,10 +183,9 @@
 4. **死卡识别**：#46/#69 已定两票制（镜像一票 + 7 天内活体探针一票），不能把 CLOSED 直接写终态；改法是两票都认 KAPOK 的 `CLOSED`，第二票用 KAPOK 卡详情做探针。`EXPIRED` 按 ADD §7 不并入死卡集合（A-4 未实测），现行转人工；卡上可能还有余额。
 5. **零输出**：卡详情和卡列表的返回里带 `verificationCode`（3DS / 绑卡验证码）。CCS 解析时必须丢弃这个字段，不落库、不写日志。
 6. **签名私钥不能进 CCS 容器**：私钥只在 Mac 上，CCS 自己发不了 KAPOK 写请求。ADD §1.2-1「写动作绝不塞进 RPS」指的是 RPS 自己的 `public` 表（同节第 4 条：对账库共库、不同 schema fm/aos，CCS 的意向单本来就写在 aos schema），所以执行请求放 **aos schema** 不违背铁律；不放 fm。由哪台机器、哪个进程执行，要 Owner 确认。执行窗是北京 08:00–20:00，执行机器这段时间必须在线；KAPOK 有 IP 白名单。
-7. **要问 KAPOK 技术支持的**（文档没写）：
-   - 注销后再发生的 REFUND 退到哪里；
-   - 对已 CLOSED 的卡再发 close 会怎样；FROZEN / BLOCKED / UNACTIVE 卡能否 UNLOAD 或 close；
-   - GET 查询要不要签名（决定没有私钥的地方能否做探针）。
+7. **还没确认的**：
+   - GET 查询要不要签名（决定没有私钥的地方能否做探针）；
+   - API 直接 close 有余额的卡，返回什么错误码（后台会拒，API 未实测）；对已 CLOSED 的卡再 close 返回什么。
 
 ## 5. 不改业务口径、可以先做的（仍需 Owner 点头再部署）
 
