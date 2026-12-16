@@ -461,3 +461,28 @@
 
 ### 13.5 还没收尾的
 - 单卡查询页「ARS 现在」一栏应把排除名单算进去。页面所在位置待 Owner 确认。
+
+## 14. kapok-loader 0006 · KAPOK 充值领取查 CCS 注销锁（D6 B 层）
+
+### 14.1 起因
+KAPOK 销卡改为两步：先转出余额，再注销。CCS 处理一张卡期间，如果又有充值落进去，注销会被拒。领取函数是出钱前的最后一道门，所以在这里现查 CCS 锁。方案见 `kapok/docs/CCS-ARS联锁方案.md`（Owner 12-16 拍板 Q1–Q6）。
+
+### 14.2 改了什么（kapok-loader `sql/0006_claim_ccs_lock_up.sql`，Bitbucket 分支 `ccs/0006-claim-lock-1216` @72fe575）
+- `fm.kapok_load_claim`：新单分支在卡准入之后、24h 上限之前加一项检查。卡在 `aos.cancel_lock` 有未释放的锁 → REJECTED `CCS_LOCKED`。重试分支不改，其余与 0001 逐字相同。签名、属主、权限都不变。
+- 新函数 `fm.kapok_load_inflight(text)`：返回该卡 PENDING / CLAIMED / UNKNOWN 的笔数，只授权给 fm_service。
+- 防呆：线上领取函数的 md5 必须是 0001 版本（`2dddd78a…`）。回滚脚本在有未释放锁时中止。
+
+### 14.3 执行前验证
+- 本地 PG16 实测通过：自检 8/8；锁定卡拒单、锁已释放和无锁的卡正常领取、锁定卡上的 UNKNOWN 照常重试；在途计数正确；anon / authenticated / service_role / kapok_loader 都调不了新函数；回滚 3/3，领取函数逐字恢复成 0001。
+- 执行前只读核对：领取函数确认是 0001 版本；新函数名未被占用；未释放锁 0；队列在途 0。
+
+### 14.4 执行结果
+- Owner 于 12-16 执行成功，核对表 8 行全为 true。
+- 开发者只读复核：
+  - 领取函数已包含 `CCS_LOCKED`，md5 现为 `71eb2434…`。日后若回滚后要重装，防呆值要以这个为准重新核对。
+  - 领取函数权限仍是 postgres、kapok_loader；新函数权限是 postgres、fm_service。说明（comment）已更新。
+  - 队列 REJECTED 0 笔，在途 0 笔。kapok_loader 心跳 04:08 UTC 正常。未释放锁 0 把，所以领单行为和执行前一样。
+
+### 14.5 还没收尾的
+- Bitbucket 分支 `ccs/0006-claim-lock-1216` 还没合进 kapok-loader main，合并要 Owner 批准。
+- C 层（ARS 判定、可充名单视图、对比测试、自动冻卡跳过锁定卡）和 A 层（CCS 执行通道）还没写。
