@@ -485,4 +485,35 @@ KAPOK 销卡改为两步：先转出余额，再注销。CCS 处理一张卡期�
 
 ### 14.5 还没收尾的
 - Bitbucket 分支 `ccs/0006-claim-lock-1216` 还没合进 kapok-loader main，合并要 Owner 批准。
-- C 层（ARS 判定、可充名单视图、对比测试、自动冻卡跳过锁定卡）和 A 层（CCS 执行通道）还没写。
+- C 层已写，见 §15。A 层（CCS 执行通道）还没写。
+
+## 15. ARS 0073 · 可充名单视图排除 CCS 注销锁（D6 C 层）
+
+### 15.1 起因
+接 §14。ARS 判定卡能不能充值时，也要认 CCS 注销锁：`eligible_for_recharge` 遇到锁定卡返回 `CCS_LOCK`。面板和各名单用的 `fm.v_chargeable_cards` 必须和它同一口径（parity 测试钉死），所以视图同批加同一条排除。
+
+### 15.2 改了什么（ARS `supabase/migrations/0073_fm_chargeable_ccs_lock.sql`，Bitbucket 分支 `ccs/d6-ccs-lock-1216` @2dbd7aa，编号认领 @3872dbe）
+- `fm.v_chargeable_cards`：在 0044 的视图定义末尾只加一条：`aos.cancel_lock` 里有这张卡未释放的锁就排除。其余逐字不变。说明（comment）更新到 v8。
+- 同一分支的代码（未发版）：
+  - 判定返回 `CCS_LOCK`；
+  - 读锁表失败时按"无锁"继续本轮，同时报 P2 `CCS_LOCK_UNREADABLE`；
+  - 自动冻卡跳过锁定卡；
+  - 隔夜报告加了原因说明；
+  - 新增或同步了测试。
+
+### 15.3 执行前验证
+- 本地 PG16 顺序重放全部 73 个迁移：上锁后视图只少了被锁的卡；锁释放后卡回到视图；fm_service 能读视图和锁表。
+- pytest 全套与改动前基线逐条对比，没有新增失败（新增 9 条全部通过，含 parity）。ruff 通过；mypy 没有新增错误。
+
+### 15.4 执行结果
+- Owner 于 12-16 在 RPS SQL Editor 执行成功（Success. No rows returned）。
+- 开发者只读复核：
+  - 视图定义已包含 `aos.cancel_lock` 的排除，md5 `6a24fc64…`；说明为 v8；
+  - 属主 postgres，fm_service 能读；
+  - 未释放锁 0 把，视图当前 18 行，所以可充名单和执行前一样。
+
+### 15.5 还没收尾的
+- ARS 分支 `ccs/d6-ccs-lock-1216` 还没合进 main，合并要 Owner 批准；之后发版，避开北京时间 20:25–23:45。发版前只有视图这一侧在挡锁定卡。
+- 线上 Retool 单卡查询要手动加一行 `CCS_LOCK`。
+- 需查看服务器上 `ARS_ALERT_ONLY_KINDS` 的值，确认 `CCS_LOCK_UNREADABLE` 没有被屏蔽。
+- kapok-loader 0006 分支合进 main（见 §14.5）；A 层（CCS 执行通道）。
