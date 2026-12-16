@@ -172,6 +172,25 @@
 - **限频**：按出口 IP 5 QPS，429 不带 Retry-After。
 - **执行通道已存在**：kapok-loader 是 Mac 上常驻的 KAPOK 写操作程序（私钥不离开 Mac，出口经 SSH 隧道走宝塔固定 IP），从 RPS 队列 claim / report。CCS 的转出、注销可以照这个模式扩展，不用另起一套。
 
+**沙箱实测（2026-12-16，Owner 在 Mac 运行 `kapok/scripts/ccs_sandbox_probe.py probe --live`，沙箱卡 ACTIVE、可用 4500 分）**
+
+| 步骤 | 结果 |
+|---|---|
+| 带余额直接 close | **拒：`FAILED_PRECONDITION`（HTTP 400）**，与后台一致 |
+| 全额 unload 4500 分 | SUCCESS，有 transactionId；余额变 0、卡仍 ACTIVE |
+| 同键重发 unload | SUCCESS，**transactionId 与第一次相同**（钱只转一次） |
+| 卡交易列表直查（cardId + transactionType=UNLOAD，无时间窗） | `/issuing/v1/...` 回 `INVALID_ARGUMENT`（400）；`/v1/...` 回 200 但不是 JSON。采集器用 `/issuing/v1/...` + startTime/endTime 正常，推断缺时间窗所致，未再测 |
+| 余额 0 后 close | 受理 PROCESSING；同键重发仍回 PROCESSING；**约 3 秒变 CLOSED** |
+| 已 CLOSED 再 close（新键） | `FAILED_PRECONDITION`（400） |
+| 已 CLOSED 再 unload 100 分 / load 2000 分 | 都回 `INTERNAL`（HTTP 500），余额仍 0（不是明确的业务拒绝） |
+
+结论：
+- 「先转出、再注销」在 API 上走得通；带余额注销被拒，不会吞钱。
+- unload 同键重发安全，超时后同键重发即可拿回原结果。
+- close 是异步但很快（沙箱 3 秒），以卡详情 CLOSED 为准；收到 `FAILED_PRECONDITION` 时要回查卡状态，CLOSED 就算已注销（与 kapok-loader 冻卡「FAILED_PRECONDITION 回查」同一做法）。
+- 对已注销卡充值回 500：ARS 若给已注销卡发充值，会落成「结果未知」，需要 ARS 侧按卡状态先排除（卡目录已把 CLOSED 映射为 CANCELED，现有守卫会拦）。
+- 沙箱已无 ACTIVE 卡（这张已注销），以后沙箱联调要先开新卡。
+
 **对 CCS 的结论与建议（推断，待复查后定稿）**
 
 1. **先转出再注销**：文档没写注销会自动退余额，历史上 26/30 张关卡前都先做了 UNLOAD。不能假设自动退，所以 KAPOK 流程定为：现读卡详情 → `available` 全额 UNLOAD → 再读确认 `available = 0` → close → 轮询卡详情直到 `CLOSED`。
@@ -185,7 +204,7 @@
 6. **签名私钥不能进 CCS 容器**：私钥只在 Mac 上，CCS 自己发不了 KAPOK 写请求。ADD §1.2-1「写动作绝不塞进 RPS」指的是 RPS 自己的 `public` 表（同节第 4 条：对账库共库、不同 schema fm/aos，CCS 的意向单本来就写在 aos schema），所以执行请求放 **aos schema** 不违背铁律；不放 fm。由哪台机器、哪个进程执行，要 Owner 确认。执行窗是北京 08:00–20:00，执行机器这段时间必须在线；KAPOK 有 IP 白名单。
 7. **还没确认的**：
    - GET 查询要不要签名（决定没有私钥的地方能否做探针）；
-   - API 直接 close 有余额的卡，返回什么错误码（后台会拒，API 未实测）；对已 CLOSED 的卡再 close 返回什么。
+   - 卡交易列表按 cardId + UNLOAD 直查的正确参数（带 startTime/endTime 是否可用）；生产上可先用每小时同步进 `raw.raw_kapok_card_txn` 的 UNLOAD 行做核对。
 
 ## 5. 不改业务口径、可以先做的（仍需 Owner 点头再部署）
 
